@@ -1,55 +1,77 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using RelAte.Api.Services;
 using RelAte.Ingestion;
 
-Console.WriteLine("=================================================================");
-Console.WriteLine("RelAte Ingestion Worker (.NET 10)");
-Console.WriteLine("Tracks 2A (Sivaram - Extractor) & 2B (Pradeep - Normalizer/Embed)");
-Console.WriteLine("=================================================================");
-
-var samplesDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "golden_samples"));
-Console.WriteLine($"\nScanning Golden Samples Directory:\n{samplesDir}\n");
-
-if (!Directory.Exists(samplesDir))
+var runTrack2B = args.Contains("--full");
+var folder = args.FirstOrDefault(a => !a.StartsWith("--"));
+if (folder == null || !Directory.Exists(folder))
 {
-    Directory.CreateDirectory(samplesDir);
+    Console.WriteLine("Give a valid folder path.");
+    return;
 }
 
-// Find all supported resume documents
-var supportedExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".pdf", ".docx", ".txt" };
-var files = Directory.GetFiles(samplesDir)
-    .Where(f => supportedExtensions.Contains(Path.GetExtension(f)))
-    .ToList();
+var inputDir = Path.GetFullPath(folder);
+var outputDir = Path.Combine(Directory.GetParent(inputDir)!.FullName, "outputs");
+Directory.CreateDirectory(outputDir);
+var jsonOptions = new JsonSerializerOptions { WriteIndented = true };
 
-Console.WriteLine($"Found {files.Count} resume file(s) for ingestion.");
+ILlmProvider llm = new MockLlmProvider();
+var normalizer = new SkillNormalizer(llm);
+var embedder = new VectorEmbedder(llm, Environment.GetEnvironmentVariable("AZURE_SQL_CONNECTION_STRING") ?? "");
 
-// Initialize LLM provider & services (Mock or Gemini/Azure based on environment)
-ILlmProvider llmProvider = new MockLlmProvider();
-var normalizer = new SkillNormalizer(llmProvider);
-var connectionString = Environment.GetEnvironmentVariable("AZURE_SQL_CONNECTION_STRING") ?? "";
-var embedder = new VectorEmbedder(llmProvider, connectionString);
+var seen = new HashSet<string>();
+var counts = new Dictionary<string, int>();
+using var report = new StreamWriter(Path.Combine(outputDir, "report.csv"));
+report.WriteLine("file_path,status,is_resume");
 
-foreach (var file in files)
+void Record(string path, string status, bool? isResume)
 {
-    Console.WriteLine($"\n--- Processing: {Path.GetFileName(file)} ---");
+    counts[status] = counts.GetValueOrDefault(status) + 1;
+    report.WriteLine($"\"{path.Replace("\"", "\"\"")}\",{status},{isResume}");
+    Console.WriteLine($"[{status}] {Path.GetFileName(path)}");
+}
+
+foreach (var file in Directory.EnumerateFiles(inputDir, "*", SearchOption.AllDirectories))
+{
     try
     {
-        // Step 1: Text & Contact Extraction (Track 2A)
-        var extracted = ResumeExtractor.ProcessResume(file);
-        Console.WriteLine($"[Extracted] Hash: {extracted.FileHash[..12]}... | Email: {extracted.Email ?? "N/A"} | LinkedIn: {extracted.LinkedInUrl ?? "N/A"}");
+        var hash = ResumeExtractor.ComputeFileHash(file);
+        if (!seen.Add(hash))
+        {
+            Record(file, "duplicate", null);
+            continue;
+        }
 
-        // Step 2: Canonical Skill Normalization (Track 2B)
-        var normalized = await normalizer.NormalizeSkillsAsync(extracted.RawText);
-        Console.WriteLine($"[Normalized] Candidate: {normalized.FullName} | Role: {normalized.CurrentRole} | Exp: {normalized.TotalExperienceYears}y");
-        Console.WriteLine($"[Skills] {string.Join(", ", normalized.Skills.Select(s => s.CanonicalSkill))}");
+        var extracted = Path.GetExtension(file).Equals(".doc", StringComparison.OrdinalIgnoreCase)
+            ? DocumentHelpers.ProcessDoc(file)
+            : ResumeExtractor.ProcessResume(file);
 
-        // Step 3: Embed & Upsert into Azure SQL (Track 2B)
-        var embedding = await embedder.GenerateEmbeddingAsync(normalized);
-        await embedder.UpsertCandidateToAzureSqlAsync(extracted, normalized, embedding);
+        var success = extracted.ExtractionStatus == "success";
+        var isResume = success && DocumentHelpers.LooksLikeResume(extracted);
+        var sections = DocumentHelpers.GetSections(extracted.RawText);
+
+        var json = JsonSerializer.SerializeToNode(extracted)!.AsObject();
+        json["is_resume"] = success ? isResume : null;
+        json["location"] = DocumentHelpers.GetLocation(extracted.RawText);
+        foreach (var key in new[] { "summary", "education", "employment_history", "skills_section", "projects", "certifications" })
+            json[key] = sections.GetValueOrDefault(key)?.Trim();
+
+        File.WriteAllText(Path.Combine(outputDir, $"{extracted.FileName}_{hash[..8]}.json"), json.ToJsonString(jsonOptions));
+        Record(file, extracted.ExtractionStatus, success ? isResume : null);
+
+        if (runTrack2B && isResume)
+        {
+            var normalized = await normalizer.NormalizeSkillsAsync(extracted.RawText);
+            var embedding = await embedder.GenerateEmbeddingAsync(normalized);
+            await embedder.UpsertCandidateToAzureSqlAsync(extracted, normalized, embedding);
+        }
     }
     catch (Exception ex)
     {
-        Console.WriteLine($"[Error] Failed processing '{Path.GetFileName(file)}': {ex.Message}");
+        Record(file, "error", null);
+        Console.WriteLine(ex.Message);
     }
 }
 
-Console.WriteLine("\nIngestion pipeline execution complete.");
+Console.WriteLine("\n" + string.Join(" | ", counts.Select(c => $"{c.Key}: {c.Value}")));
