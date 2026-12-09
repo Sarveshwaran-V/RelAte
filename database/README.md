@@ -1,23 +1,28 @@
-# Azure SQL & Vector Storage Setup
+# Database Setup: SSMS (Local Dev) & Azure SQL (Production)
 
 This directory contains database DDL scripts and stored procedures for the RelAte candidate intelligence engine.
 
-## Schema Overview
+## Path A: Local Development via SSMS (Current Phase)
 
-1. **`dbo.candidates`**: Stores raw resume content, parsed demographic information (Name, Email, Phone, LinkedIn URL, Experience, Role).
-2. **`dbo.candidate_skills`**: Stores canonical normalized skill tags and mentions extracted from resumes.
-3. **`dbo.candidate_embeddings`**: Stores 1536-dimensional vector embeddings generated using Gemini / Azure OpenAI embedding models, using Azure SQL's native `VECTOR(1536, FLOAT32)` data type.
+Standard SQL Server / SQL Server Express / LocalDB in **SSMS** does not support the Azure SQL `VECTOR(1536, FLOAT32)` type yet. Use the scripts under `database/ssms/`, which store embeddings as JSON float arrays in `NVARCHAR(MAX)` with `ISJSON` validation:
 
-## Execution Order
+1. Open **SSMS** and connect to your local SQL Server instance (e.g. `localhost`, `.\SQLEXPRESS`, or `(localdb)\MSSQLLocalDB`).
+2. Run scripts in order:
+   - `ssms/01_create_db_and_schema.sql` — Creates `RelAteDB`, `dbo.candidates`, `dbo.candidate_skills`, and `dbo.candidate_embeddings`.
+   - `ssms/02_hybrid_retrieval_ssms.sql` — Installs `dbo.usp_HybridRetrieveCandidates` (keyword + experience filtering + JSON embeddings).
+   - `ssms/03_seed_mock_ssms.sql` — Populates 3 sample candidates for immediate testing.
 
-1. Connect to your Azure SQL database instance via Azure Data Studio, SSMS, or VS Code SQL extension.
-2. Run `schema.sql` to create all tables and relational indexes.
-3. Run `hybrid_retrieval.sql` to install the hybrid search stored procedure `usp_HybridRetrieveCandidates`.
-4. (Optional for local dev) Run `seed_mock.sql` to populate sample candidates.
-
-## Connecting from Backend
-
-Set the connection string in your `.env`:
-```env
-AZURE_SQL_CONNECTION_STRING="Driver={ODBC Driver 18 for SQL Server};Server=tcp:<your-server>.database.windows.net,1433;Database=relate_db;Uid=<user>;Pwd=<password>;Encrypt=yes;TrustServerCertificate=no;Connection Timeout=30;"
+Set the local connection string in `appsettings.Development.json` or environment variable `AZURE_SQL_CONNECTION_STRING`:
+```text
+Server=(localdb)\MSSQLLocalDB;Database=RelAteDB;Trusted_Connection=True;TrustServerCertificate=True;
 ```
+
+## Path B: Converting from SSMS to Azure SQL
+
+When ready to cut over to **Azure SQL Database**:
+
+1. Export/Import `RelAteDB` from SSMS to Azure SQL (e.g., **Tasks -> Deploy Database to Microsoft Azure SQL Database...** in SSMS, or BACPAC import).
+2. Run `azure_migration.sql` on the Azure SQL database to add the native `VECTOR(1536, FLOAT32)` column and convert all `embedding_json` rows via `CAST(embedding_json AS VECTOR(1536))`.
+3. Run `hybrid_retrieval.sql` on Azure SQL to switch `dbo.usp_HybridRetrieveCandidates` to native `VECTOR_DISTANCE('cosine', ...)`.
+
+*(For a fresh Azure SQL instance with no SSMS data, run `schema.sql` and `hybrid_retrieval.sql` directly.)*

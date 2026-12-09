@@ -13,12 +13,14 @@ public class GeminiFlashProvider : ILlmProvider
     private readonly HttpClient _httpClient;
     private readonly string _apiKey;
     private readonly string _model;
+    private readonly string _embeddingModel;
 
     public GeminiFlashProvider(HttpClient httpClient, IConfiguration configuration)
     {
         _httpClient = httpClient;
         _apiKey = configuration["Gemini:ApiKey"] ?? Environment.GetEnvironmentVariable("GEMINI_API_KEY") ?? "";
         _model = configuration["Gemini:Model"] ?? "gemini-1.5-flash";
+        _embeddingModel = configuration["Gemini:EmbeddingModel"] ?? "text-embedding-004";
     }
 
     public async Task<string> GenerateTextAsync(string prompt, string? systemInstruction = null, double temperature = 0.2)
@@ -28,19 +30,24 @@ public class GeminiFlashProvider : ILlmProvider
 
         var endpoint = $"https://generativelanguage.googleapis.com/v1beta/models/{_model}:generateContent?key={_apiKey}";
 
-        var requestBody = new
+        var payload = new Dictionary<string, object>
         {
-            contents = new[]
+            ["contents"] = new[]
             {
-                new
-                {
-                    parts = new[] { new { text = prompt } }
-                }
+                new { parts = new[] { new { text = prompt } } }
             },
-            generationConfig = new { temperature }
+            ["generationConfig"] = new { temperature }
         };
 
-        var json = JsonSerializer.Serialize(requestBody);
+        if (!string.IsNullOrWhiteSpace(systemInstruction))
+        {
+            payload["system_instruction"] = new
+            {
+                parts = new[] { new { text = systemInstruction } }
+            };
+        }
+
+        var json = JsonSerializer.Serialize(payload);
         var content = new StringContent(json, Encoding.UTF8, "application/json");
 
         var response = await _httpClient.PostAsync(endpoint, content);
@@ -67,12 +74,8 @@ public class GeminiFlashProvider : ILlmProvider
         try
         {
             var rawText = await GenerateTextAsync(prompt, temperature: 0.0);
-            var clean = rawText.Trim();
-            if (clean.StartsWith("```json")) clean = clean[7..];
-            if (clean.StartsWith("```")) clean = clean[3..];
-            if (clean.EndsWith("```")) clean = clean[..^3];
-
-            return JsonSerializer.Deserialize<ParsedJD>(clean.Trim()) ?? GetFallbackJD();
+            var clean = StripCodeFences(rawText);
+            return JsonSerializer.Deserialize<ParsedJD>(clean) ?? GetFallbackJD();
         }
         catch
         {
@@ -80,11 +83,50 @@ public class GeminiFlashProvider : ILlmProvider
         }
     }
 
-    public Task<float[]> GenerateEmbeddingAsync(string text)
+    public async Task<float[]> GenerateEmbeddingAsync(string text)
     {
-        // 1536-dimensional vector embedding
-        var vector = new float[1536];
-        return Task.FromResult(vector);
+        if (string.IsNullOrEmpty(_apiKey))
+            throw new InvalidOperationException("GEMINI_API_KEY is not configured.");
+
+        var endpoint = $"https://generativelanguage.googleapis.com/v1beta/models/{_embeddingModel}:embedContent?key={_apiKey}";
+
+        var payload = new
+        {
+            model = $"models/{_embeddingModel}",
+            content = new
+            {
+                parts = new[] { new { text } }
+            },
+            outputDimensionality = 1536
+        };
+
+        var json = JsonSerializer.Serialize(payload);
+        var content = new StringContent(json, Encoding.UTF8, "application/json");
+
+        var response = await _httpClient.PostAsync(endpoint, content);
+        response.EnsureSuccessStatusCode();
+
+        var responseJson = await response.Content.ReadAsStringAsync();
+        using var doc = JsonDocument.Parse(responseJson);
+        var valuesElement = doc.RootElement.GetProperty("embedding").GetProperty("values");
+
+        var vector = new float[valuesElement.GetArrayLength()];
+        var idx = 0;
+        foreach (var item in valuesElement.EnumerateArray())
+        {
+            vector[idx++] = item.GetSingle();
+        }
+
+        return vector;
+    }
+
+    internal static string StripCodeFences(string rawText)
+    {
+        var clean = rawText.Trim();
+        if (clean.StartsWith("```json", StringComparison.OrdinalIgnoreCase)) clean = clean[7..];
+        else if (clean.StartsWith("```")) clean = clean[3..];
+        if (clean.EndsWith("```")) clean = clean[..^3];
+        return clean.Trim();
     }
 
     private static ParsedJD GetFallbackJD() => new()
@@ -105,6 +147,7 @@ public class AzureOpenAIProvider : ILlmProvider
     private readonly string _endpoint;
     private readonly string _apiKey;
     private readonly string _deployment;
+    private readonly string _embeddingDeployment;
 
     public AzureOpenAIProvider(HttpClient httpClient, IConfiguration configuration)
     {
@@ -112,6 +155,7 @@ public class AzureOpenAIProvider : ILlmProvider
         _endpoint = configuration["AzureOpenAI:Endpoint"] ?? "";
         _apiKey = configuration["AzureOpenAI:ApiKey"] ?? "";
         _deployment = configuration["AzureOpenAI:ChatDeployment"] ?? "gpt-4o-mini";
+        _embeddingDeployment = configuration["AzureOpenAI:EmbeddingDeployment"] ?? "text-embedding-3-small";
     }
 
     public async Task<string> GenerateTextAsync(string prompt, string? systemInstruction = null, double temperature = 0.2)
@@ -120,7 +164,7 @@ public class AzureOpenAIProvider : ILlmProvider
             throw new InvalidOperationException("Azure OpenAI credentials are not configured.");
 
         var url = $"{_endpoint.TrimEnd('/')}/openai/deployments/{_deployment}/chat/completions?api-version=2024-02-15-preview";
-        
+
         var messages = new List<object>();
         if (!string.IsNullOrEmpty(systemInstruction))
         {
@@ -155,17 +199,40 @@ public class AzureOpenAIProvider : ILlmProvider
                      "role_title, mandatory_skills, optional_skills, min_experience_years.\n\n" + rawJdText;
 
         var rawText = await GenerateTextAsync(prompt, temperature: 0.0);
-        var clean = rawText.Trim();
-        if (clean.StartsWith("```json")) clean = clean[7..];
-        if (clean.StartsWith("```")) clean = clean[3..];
-        if (clean.EndsWith("```")) clean = clean[..^3];
+        var clean = GeminiFlashProvider.StripCodeFences(rawText);
 
-        return JsonSerializer.Deserialize<ParsedJD>(clean.Trim()) ?? new ParsedJD();
+        return JsonSerializer.Deserialize<ParsedJD>(clean) ?? new ParsedJD();
     }
 
-    public Task<float[]> GenerateEmbeddingAsync(string text)
+    public async Task<float[]> GenerateEmbeddingAsync(string text)
     {
-        return Task.FromResult(new float[1536]);
+        if (string.IsNullOrEmpty(_apiKey) || string.IsNullOrEmpty(_endpoint))
+            throw new InvalidOperationException("Azure OpenAI credentials are not configured.");
+
+        var url = $"{_endpoint.TrimEnd('/')}/openai/deployments/{_embeddingDeployment}/embeddings?api-version=2024-02-15-preview";
+
+        var requestBody = new { input = text };
+        var json = JsonSerializer.Serialize(requestBody);
+        var content = new StringContent(json, Encoding.UTF8, "application/json");
+
+        var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = content };
+        request.Headers.Add("api-key", _apiKey);
+
+        var response = await _httpClient.SendAsync(request);
+        response.EnsureSuccessStatusCode();
+
+        var responseJson = await response.Content.ReadAsStringAsync();
+        using var doc = JsonDocument.Parse(responseJson);
+        var embeddingElement = doc.RootElement.GetProperty("data")[0].GetProperty("embedding");
+
+        var vector = new float[embeddingElement.GetArrayLength()];
+        var idx = 0;
+        foreach (var item in embeddingElement.EnumerateArray())
+        {
+            vector[idx++] = item.GetSingle();
+        }
+
+        return vector;
     }
 }
 

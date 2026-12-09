@@ -14,7 +14,6 @@ if (!Directory.Exists(samplesDir))
     Directory.CreateDirectory(samplesDir);
 }
 
-// Find all supported resume documents
 var supportedExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".pdf", ".docx", ".txt" };
 var files = Directory.GetFiles(samplesDir)
     .Where(f => supportedExtensions.Contains(Path.GetExtension(f)))
@@ -22,7 +21,6 @@ var files = Directory.GetFiles(samplesDir)
 
 Console.WriteLine($"Found {files.Count} resume file(s) for ingestion.");
 
-// Initialize LLM provider & services (Mock or Gemini/Azure based on environment)
 ILlmProvider llmProvider = new MockLlmProvider();
 var normalizer = new SkillNormalizer(llmProvider);
 var connectionString = Environment.GetEnvironmentVariable("AZURE_SQL_CONNECTION_STRING") ?? "";
@@ -33,18 +31,15 @@ foreach (var file in files)
     Console.WriteLine($"\n--- Processing: {Path.GetFileName(file)} ---");
     try
     {
-        // Step 1: Text & Contact Extraction (Track 2A)
         var extracted = ResumeExtractor.ProcessResume(file);
         Console.WriteLine($"[Extracted] Hash: {extracted.FileHash[..12]}... | Email: {extracted.Email ?? "N/A"} | LinkedIn: {extracted.LinkedInUrl ?? "N/A"}");
 
-        // Step 2: Canonical Skill Normalization (Track 2B)
         var normalized = await normalizer.NormalizeSkillsAsync(extracted.RawText);
         Console.WriteLine($"[Normalized] Candidate: {normalized.FullName} | Role: {normalized.CurrentRole} | Exp: {normalized.TotalExperienceYears}y");
         Console.WriteLine($"[Skills] {string.Join(", ", normalized.Skills.Select(s => s.CanonicalSkill))}");
 
-        // Step 3: Embed & Upsert into Azure SQL (Track 2B)
         var embedding = await embedder.GenerateEmbeddingAsync(normalized);
-        await embedder.UpsertCandidateToAzureSqlAsync(extracted, normalized, embedding);
+        await embedder.UpsertCandidateToSqlAsync(extracted, normalized, embedding);
     }
     catch (Exception ex)
     {
