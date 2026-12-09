@@ -21,7 +21,7 @@ var files = Directory.GetFiles(samplesDir)
 
 Console.WriteLine($"Found {files.Count} resume file(s) for ingestion.");
 
-ILlmProvider llmProvider = new MockLlmProvider();
+ILlmProvider llmProvider = new FakeResumeLlmProvider();
 var normalizer = new SkillNormalizer(llmProvider);
 var connectionString = Environment.GetEnvironmentVariable("AZURE_SQL_CONNECTION_STRING") ?? "";
 var embedder = new VectorEmbedder(llmProvider, connectionString);
