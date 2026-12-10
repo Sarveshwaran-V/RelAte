@@ -43,7 +43,9 @@ public class VectorEmbedder
             try
             {
                 var embedding = await _llmProvider.GenerateEmbeddingAsync(denseText);
-
+                modelName ??= string.Equals(Environment.GetEnvironmentVariable("LLM_PROVIDER"), "gemini", StringComparison.OrdinalIgnoreCase)
+                ? Environment.GetEnvironmentVariable("Gemini__EmbeddingModel") ?? "gemini-embedding-001"
+                : "fake-embedding";
                 // The SSMS JSON column accepts any length, so we check here, before the data
                 // reaches a database that would only complain during the Azure migration.
                 if (embedding.Length != ExpectedDimensions)
@@ -86,7 +88,7 @@ public class VectorEmbedder
         ExtractedResume extracted,
         NormalizedCandidateProfile normalized,
         float[] embedding,
-        string modelName = "text-embedding-004")
+        string modelName = null)
     {
         if (embedding.Length != ExpectedDimensions)
         {
