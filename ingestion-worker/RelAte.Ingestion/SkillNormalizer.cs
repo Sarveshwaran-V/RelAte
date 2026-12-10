@@ -147,7 +147,7 @@ public class SkillNormalizer
     }
 
     // Retry only problems that can go away by themselves.
-    private static bool IsRetryable(Exception ex)
+    internal static bool IsRetryable(Exception ex)
     {
         if (ex is JsonException) return true;   // the LLM may answer correctly next time
 
