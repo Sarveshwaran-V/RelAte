@@ -48,11 +48,38 @@ public class SkillNormalizer
         Return ONLY valid JSON.
         """;
 
+    // NEW: known spelling variants -> the one agreed name the scorer will compare against.
+    // OrdinalIgnoreCase means "JS", "js" and "Js" all find the same entry.
+    private static readonly Dictionary<string, string> SkillAliases =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["js"] = "JavaScript",
+            ["c sharp"] = "C#",
+            ["csharp"] = "C#",
+            ["mssql"] = "SQL Server",
+            ["ms sql"] = "SQL Server",
+            ["dotnet core"] = ".NET Core",
+            [".net core"] = ".NET Core"
+        };
+
     private readonly ILlmProvider _llmProvider;
 
     public SkillNormalizer(ILlmProvider llmProvider)
     {
         _llmProvider = llmProvider;
+    }
+
+    // NEW: maps a skill name to its agreed spelling, or returns it unchanged.
+    public static string CleanSkillName(string? raw)
+    {
+        var trimmed = raw?.Trim() ?? string.Empty;
+
+        if (SkillAliases.TryGetValue(trimmed, out var canonical))
+        {
+            return canonical;
+        }
+
+        return trimmed;
     }
 
     public async Task<NormalizedCandidateProfile> NormalizeSkillsAsync(string rawResumeText)
@@ -74,7 +101,16 @@ public class SkillNormalizer
                 if (clean.EndsWith("```")) clean = clean[..^3];
 
                 var profile = JsonSerializer.Deserialize<NormalizedCandidateProfile>(clean.Trim());
-                if (profile != null) return profile;
+                if (profile != null)
+                {
+                    // NEW: second safety net after the LLM's answer
+                    foreach (var skill in profile.Skills)
+                    {
+                        skill.CanonicalSkill = CleanSkillName(skill.CanonicalSkill);
+                    }
+
+                    return profile;
+                }
             }
             catch (Exception ex)
             {
