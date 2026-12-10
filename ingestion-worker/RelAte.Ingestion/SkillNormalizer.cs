@@ -82,6 +82,11 @@ public class SkillNormalizer
         return trimmed;
     }
 
+    private static void ValidateAndCleanProfile(NormalizedCandidateProfile profile)
+    {
+        profile.Skills.RemoveAll(s => string.IsNullOrWhiteSpace(s.CanonicalSkill));
+    }
+
     public async Task<NormalizedCandidateProfile> NormalizeSkillsAsync(string rawResumeText)
     {
         var truncated = rawResumeText.Length > 4000 ? rawResumeText[..4000] : rawResumeText;
@@ -108,7 +113,7 @@ public class SkillNormalizer
                     {
                         skill.CanonicalSkill = CleanSkillName(skill.CanonicalSkill);
                     }
-
+                    ValidateAndCleanProfile(profile);
                     return profile;
                 }
             }
