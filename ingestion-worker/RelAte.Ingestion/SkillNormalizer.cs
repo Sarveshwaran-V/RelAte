@@ -48,7 +48,10 @@ public class SkillNormalizer
         Return ONLY valid JSON.
         """;
 
-    // NEW: known spelling variants -> the one agreed name the scorer will compare against.
+    // Matches NVARCHAR(100) of candidate_skills.canonical_skill in schema.sql
+    private const int MaxSkillNameLength = 100;
+
+    // Known spelling variants -> the one agreed name the scorer will compare against.
     // OrdinalIgnoreCase means "JS", "js" and "Js" all find the same entry.
     private static readonly Dictionary<string, string> SkillAliases =
         new(StringComparer.OrdinalIgnoreCase)
@@ -85,11 +88,12 @@ public class SkillNormalizer
     private static void ValidateAndCleanProfile(NormalizedCandidateProfile profile)
     {
         profile.Skills.RemoveAll(s => string.IsNullOrWhiteSpace(s.CanonicalSkill));
+        profile.Skills.RemoveAll(s => s.CanonicalSkill.Length > MaxSkillNameLength);
 
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         profile.Skills.RemoveAll(s => !seen.Add(s.CanonicalSkill));
     }
-    
+
     public async Task<NormalizedCandidateProfile> NormalizeSkillsAsync(string rawResumeText)
     {
         var truncated = rawResumeText.Length > 4000 ? rawResumeText[..4000] : rawResumeText;
