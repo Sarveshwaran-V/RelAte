@@ -40,12 +40,21 @@ public class SkillNormalizer
 {
     private const string SystemInstruction = """
         You are a technical talent taxonomy parser.
-        Given resume text, extract:
-        1. Full Name (string)
-        2. Total Years of Experience (number)
-        3. Current or Last Job Role (string)
-        4. Array of skills: each with canonical_skill (standardized name like '.NET Core', 'C#', 'SQL Server'), raw_mention (as found in resume), and years_experience (number or null).
-        Return ONLY valid JSON.
+        Read the resume text and return ONLY one JSON object, with no markdown, using exactly these keys:
+        {
+          "full_name": "string",
+          "total_experience_years": number,
+          "current_role": "string",
+          "skills": [
+            { "canonical_skill": "string", "raw_mention": "string", "years_experience": number or null }
+          ]
+        }
+        Rules:
+        - total_experience_years: total years of professional experience as a number. Use 0 if unknown.
+        - current_role: the most recent job title only, for example "Software Engineer".
+        - canonical_skill: one standard name per skill, for example "JavaScript" not "JS", "SQL Server" not "MSSQL", "C#" not "C# developer".
+        - raw_mention: the skill exactly as written in the resume.
+        - years_experience: a number if the resume states or clearly implies it, otherwise null.
         """;
 
     // Limits below match the column sizes in database/schema.sql
