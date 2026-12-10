@@ -85,8 +85,11 @@ public class SkillNormalizer
     private static void ValidateAndCleanProfile(NormalizedCandidateProfile profile)
     {
         profile.Skills.RemoveAll(s => string.IsNullOrWhiteSpace(s.CanonicalSkill));
-    }
 
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        profile.Skills.RemoveAll(s => !seen.Add(s.CanonicalSkill));
+    }
+    
     public async Task<NormalizedCandidateProfile> NormalizeSkillsAsync(string rawResumeText)
     {
         var truncated = rawResumeText.Length > 4000 ? rawResumeText[..4000] : rawResumeText;
