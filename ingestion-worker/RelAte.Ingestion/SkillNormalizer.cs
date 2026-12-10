@@ -48,8 +48,12 @@ public class SkillNormalizer
         Return ONLY valid JSON.
         """;
 
-    // Matches NVARCHAR(100) of candidate_skills.canonical_skill in schema.sql
-    private const int MaxSkillNameLength = 100;
+    // Limits below match the column sizes in database/schema.sql
+    private const int MaxNameLength = 200;          // candidates.full_name, current_or_last_role NVARCHAR(200)
+    private const int MaxSkillNameLength = 100;     // candidate_skills.canonical_skill NVARCHAR(100)
+    private const int MaxRawMentionLength = 150;    // candidate_skills.raw_skill_mention NVARCHAR(150)
+    private const double MaxSkillYears = 99.9;      // candidate_skills.years_experience DECIMAL(3,1)
+    private const double MaxTotalYears = 99.9;      // sanity limit for total experience
 
     // Known spelling variants -> the one agreed name the scorer will compare against.
     // OrdinalIgnoreCase means "JS", "js" and "Js" all find the same entry.
@@ -72,7 +76,7 @@ public class SkillNormalizer
         _llmProvider = llmProvider;
     }
 
-    // NEW: maps a skill name to its agreed spelling, or returns it unchanged.
+    // Maps a skill name to its agreed spelling, or returns it unchanged.
     public static string CleanSkillName(string? raw)
     {
         var trimmed = raw?.Trim() ?? string.Empty;
@@ -85,8 +89,45 @@ public class SkillNormalizer
         return trimmed;
     }
 
+    private static string Truncate(string? value, int maxLength)
+    {
+        var trimmed = value?.Trim() ?? string.Empty;
+        return trimmed.Length > maxLength ? trimmed[..maxLength] : trimmed;
+    }
+
+    // Final safety net: guarantees the profile fits the database before we try to save it.
     private static void ValidateAndCleanProfile(NormalizedCandidateProfile profile)
     {
+        // --- Candidate-level fields ---
+        profile.FullName = Truncate(profile.FullName, MaxNameLength);
+        if (string.IsNullOrWhiteSpace(profile.FullName))
+        {
+            throw new InvalidDataException("The LLM response did not contain a candidate name.");
+        }
+
+        profile.CurrentRole = Truncate(profile.CurrentRole, MaxNameLength);
+
+        if (profile.TotalExperienceYears < 0 || profile.TotalExperienceYears > MaxTotalYears)
+        {
+            profile.TotalExperienceYears = 0;
+        }
+
+        // --- Skills ---
+        profile.Skills ??= new List<CandidateSkillInfo>();
+
+        profile.Skills.RemoveAll(s => s is null);
+
+        foreach (var skill in profile.Skills)
+        {
+            skill.CanonicalSkill = CleanSkillName(skill.CanonicalSkill);
+            skill.RawMention = Truncate(skill.RawMention, MaxRawMentionLength);
+
+            if (skill.YearsExperience < 0 || skill.YearsExperience > MaxSkillYears)
+            {
+                skill.YearsExperience = null;   // unknown is better than wrong
+            }
+        }
+
         profile.Skills.RemoveAll(s => string.IsNullOrWhiteSpace(s.CanonicalSkill));
         profile.Skills.RemoveAll(s => s.CanonicalSkill.Length > MaxSkillNameLength);
 
@@ -94,45 +135,60 @@ public class SkillNormalizer
         profile.Skills.RemoveAll(s => !seen.Add(s.CanonicalSkill));
     }
 
+    private static NormalizedCandidateProfile ParseProfile(string response)
+    {
+        var clean = response.Trim();
+        if (clean.StartsWith("```json", StringComparison.OrdinalIgnoreCase)) clean = clean[7..];
+        else if (clean.StartsWith("```")) clean = clean[3..];
+        if (clean.EndsWith("```")) clean = clean[..^3];
+
+        var profile = JsonSerializer.Deserialize<NormalizedCandidateProfile>(clean.Trim());
+        return profile ?? throw new JsonException("The LLM returned an empty JSON value.");
+    }
+
+    // Retry only problems that can go away by themselves.
+    private static bool IsRetryable(Exception ex)
+    {
+        if (ex is JsonException) return true;   // the LLM may answer correctly next time
+
+        if (ex is HttpRequestException http)
+        {
+            var code = (int?)http.StatusCode;
+            return code is null || code == 429 || code >= 500;   // network issue, rate limit, server error
+        }
+
+        return false;   // bad API key, bad config, invalid data: retrying cannot help
+    }
+
     public async Task<NormalizedCandidateProfile> NormalizeSkillsAsync(string rawResumeText)
     {
         var truncated = rawResumeText.Length > 4000 ? rawResumeText[..4000] : rawResumeText;
         var prompt = $"Resume Content:\n\n{truncated}";
 
-        const int maxRetries = 3;
+        const int maxAttempts = 3;
         var delayMs = 2000;
 
-        for (int attempt = 1; attempt <= maxRetries; attempt++)
+        for (int attempt = 1; ; attempt++)
         {
             try
             {
                 var response = await _llmProvider.GenerateTextAsync(prompt, SystemInstruction, temperature: 0.0);
-                var clean = response.Trim();
-                if (clean.StartsWith("```json")) clean = clean[7..];
-                if (clean.StartsWith("```")) clean = clean[3..];
-                if (clean.EndsWith("```")) clean = clean[..^3];
+                var profile = ParseProfile(response);
+                ValidateAndCleanProfile(profile);
+                return profile;
+            }
+            catch (Exception ex) when (attempt < maxAttempts && IsRetryable(ex))
+            {
+                Console.WriteLine($"[Warning] Normalization attempt {attempt} failed: {ex.Message}");
 
-                var profile = JsonSerializer.Deserialize<NormalizedCandidateProfile>(clean.Trim());
-                if (profile != null)
+                // Only wait for server/rate-limit problems. A bad JSON answer can be retried immediately.
+                if (ex is HttpRequestException)
                 {
-                    // NEW: second safety net after the LLM's answer
-                    foreach (var skill in profile.Skills)
-                    {
-                        skill.CanonicalSkill = CleanSkillName(skill.CanonicalSkill);
-                    }
-                    ValidateAndCleanProfile(profile);
-                    return profile;
+                    Console.WriteLine($"          Retrying in {delayMs}ms...");
+                    await Task.Delay(delayMs);
+                    delayMs *= 2;
                 }
             }
-            catch (Exception ex)
-            {
-                if (attempt == maxRetries) throw;
-                Console.WriteLine($"[Warning] Skill normalization attempt {attempt} failed: {ex.Message}. Retrying in {delayMs}ms...");
-                await Task.Delay(delayMs);
-                delayMs *= 2;
-            }
         }
-
-        return new NormalizedCandidateProfile();
     }
 }
